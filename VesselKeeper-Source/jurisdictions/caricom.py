@@ -83,6 +83,11 @@ class CaricomRuleSet(RuleSet):
         reports = {r["id"]: dict(r) for r in COMMON_REPORTS}
         for report in data.get("reports") or []:
             reports[report["id"]] = dict(report)
+        disclaimer = str(data.get("disclaimer") or "").strip()
+        if disclaimer and DISCLAIMER not in disclaimer:
+            disclaimer = DISCLAIMER + " " + disclaimer
+        elif not disclaimer:
+            disclaimer = DISCLAIMER
         super().__init__(
             id=data["id"],
             name=data["name"],
@@ -103,7 +108,7 @@ class CaricomRuleSet(RuleSet):
             retention_guidance=dict(COMMON_RETENTION),
             ports_of_registry=list(data.get("ports_of_registry") or []),
             common_ports=list(data.get("common_ports") or []),
-            disclaimer=data.get("disclaimer", DISCLAIMER),
+            disclaimer=disclaimer,
             ruleset_version=data.get("ruleset_version", "1.0.0"),
             updated_at=data.get("updated", REVIEW_DATE),
         )

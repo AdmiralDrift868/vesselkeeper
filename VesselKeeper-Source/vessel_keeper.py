@@ -53,7 +53,7 @@ REPORTS_DIR = os.path.join(DATA_DIR, "reports")
 BACKUP_DIR = os.path.join(DATA_DIR, "backups")
 RECEIPTS_DIR = os.path.join(DATA_DIR, "receipts")
 LOG_DIR = os.path.join(DATA_DIR, "logs")
-MAX_SCHEMA_VERSION = 10
+MAX_SCHEMA_VERSION = 13
 PIN_ITERATIONS = 120000
 
 # Product identity. Override the build string at package time
@@ -129,10 +129,6 @@ def set_format_state(currency=None, date_format=None):
         _format_state["currency"] = str(currency).strip().upper() or DEFAULT_CURRENCY
     if date_format in DATE_FORMAT_PATTERNS:
         _format_state["date_format"] = date_format
-
-
-def get_format_state():
-    return dict(_format_state)
 
 
 def currency_symbol(currency=None):
@@ -249,6 +245,7 @@ EXPORT_QUERIES = {
 }
 
 request_id = contextvars.ContextVar('request_id', default='system')
+current_user_name = contextvars.ContextVar('current_user_name', default='system')
 
 # Set when the user has asked the application to exit. Background threads and
 # the exception handlers stop writing to stdout/stderr once this is set: a
@@ -977,28 +974,6 @@ class ConfigManager:
             self._config.jurisdiction_ruleset_version = ruleset.ruleset_version
             self._config.jurisdiction_ruleset_updated_at = ruleset.updated_at
 
-    def apply_jurisdiction_defaults(self, ruleset_id):
-        """Overwrite jurisdiction-related settings with a ruleset's presets."""
-        registry = _load_jurisdiction_registry(
-            allow_custom=bool(getattr(self._config, "allow_custom_rulesets", True)))
-        if registry is None:
-            return False
-        ruleset = registry.get(ruleset_id)
-        if ruleset is None:
-            return False
-        defaults = ruleset.get_defaults()
-        with self._lock:
-            for key, value in defaults.items():
-                if hasattr(self._config, key):
-                    setattr(self._config, key, value)
-            self._config.gst_rate = float(defaults.get("tax_rate", 0.0))
-            self._config.jurisdiction_preset = ruleset.id
-            self._config.jurisdiction_ruleset_id = ruleset.id
-            self._config.jurisdiction_ruleset_version = ruleset.ruleset_version
-            self._config.jurisdiction_ruleset_updated_at = ruleset.updated_at
-        set_format_state(self._config.currency, self._config.date_format)
-        return True
-
     @staticmethod
     def _coerce(default, value, key=""):
         """Keep hand-edited or older config files from breaking startup."""
@@ -1211,13 +1186,6 @@ class DatabaseMetrics:
             self._e += 1
             self._t += d
 
-    def get_summary(self):
-        with self._lock:
-            avg = self._t / self._q if self._q else 0
-            er = self._e / self._q * 100 if self._q else 0
-            return {"total_queries": self._q, "error_count": self._e, "error_rate_pct": er,
-                    "avg_query_time_s": avg, "total_query_time_s": self._t}
-
 
 class ThreadSafeDatabase:
     def __init__(self, db_path: str = DATABASE_FILE):
@@ -1385,8 +1353,36 @@ class ThreadSafeDatabase:
             raise
 
     @staticmethod
-    def _exec_migration(conn, sql: str):
-        for stmt in (s.strip() for s in sql.split(';')):
+    def _split_sql(sql: str):
+        stmts = []
+        cur = []
+        in_quote = False
+        i = 0
+        while i < len(sql):
+            ch = sql[i]
+            if ch == "'":
+                if in_quote and i + 1 < len(sql) and sql[i + 1] == "'":
+                    cur.append("''")
+                    i += 2
+                    continue
+                in_quote = not in_quote
+                cur.append(ch)
+            elif ch == ';' and not in_quote:
+                stmt = ''.join(cur).strip()
+                if stmt:
+                    stmts.append(stmt)
+                cur = []
+            else:
+                cur.append(ch)
+            i += 1
+        tail = ''.join(cur).strip()
+        if tail:
+            stmts.append(tail)
+        return stmts
+
+    @classmethod
+    def _exec_migration(cls, conn, sql: str):
+        for stmt in cls._split_sql(sql):
             if not stmt:
                 continue
             try:
@@ -1496,8 +1492,7 @@ INSERT OR IGNORE INTO app_settings(key, value) VALUES
     ('session_timeout_minutes', '30'),
     ('require_pin', 'false'),
     ('pin_hash', ''),
-    ('data_retention_days', '730'),
-    ('encryption_enabled', 'false');
+    ('data_retention_days', '730');
 """,
             7: """
 CREATE TABLE IF NOT EXISTS crew_members (
@@ -1605,6 +1600,77 @@ INSERT OR IGNORE INTO app_settings(key, value) VALUES ('tax_regime', 'VAT');
 INSERT OR IGNORE INTO app_settings(key, value) VALUES ('tax_rate', '12.5');
 UPDATE app_settings SET value='10' WHERE key='schema_version';
 """,
+            11: """
+CREATE TABLE IF NOT EXISTS users (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    username TEXT NOT NULL UNIQUE,
+    display_name TEXT,
+    role TEXT NOT NULL DEFAULT 'user',
+    password_hash TEXT NOT NULL DEFAULT '',
+    active INTEGER NOT NULL DEFAULT 1,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    last_login_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_users_username ON users(username);
+UPDATE app_settings SET value='11' WHERE key='schema_version';
+""",
+            12: """
+CREATE TABLE IF NOT EXISTS part_categories (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL UNIQUE COLLATE NOCASE,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+INSERT OR IGNORE INTO part_categories(name) VALUES ('General');
+INSERT OR IGNORE INTO part_categories(name) VALUES ('Engine');
+INSERT OR IGNORE INTO part_categories(name) VALUES ('Fuel System');
+INSERT OR IGNORE INTO part_categories(name) VALUES ('Electrical');
+INSERT OR IGNORE INTO part_categories(name) VALUES ('Plumbing');
+INSERT OR IGNORE INTO part_categories(name) VALUES ('Hull & Deck');
+INSERT OR IGNORE INTO part_categories(name) VALUES ('Safety');
+INSERT OR IGNORE INTO part_categories(name) VALUES ('Navigation');
+INSERT OR IGNORE INTO part_categories(name) VALUES ('Steering');
+INSERT OR IGNORE INTO part_categories(name) VALUES ('Cooling System');
+INSERT OR IGNORE INTO part_categories(name) VALUES ('Exhaust');
+INSERT OR IGNORE INTO part_categories(name) VALUES ('Filters');
+INSERT OR IGNORE INTO part_categories(name) VALUES ('Lubricants');
+INSERT OR IGNORE INTO part_categories(name) VALUES ('Belts & Hoses');
+INSERT OR IGNORE INTO part_categories(name) VALUES ('Fasteners');
+INSERT OR IGNORE INTO part_categories(name) VALUES ('Paint & Coatings');
+INSERT OR IGNORE INTO part_categories(name) VALUES ('Tools');
+INSERT OR IGNORE INTO part_categories(name) VALUES ('Electronics');
+INSERT OR IGNORE INTO part_categories(name) VALUES ('Anchoring & Mooring');
+INSERT OR IGNORE INTO part_categories(name) VALUES ('Cleaning Supplies');
+UPDATE app_settings SET value='12' WHERE key='schema_version';
+""",
+            13: """
+INSERT OR IGNORE INTO task_templates(name,system,description,priority,interval_days,interval_hours,default_vessel_type) VALUES
+('Engine Oil Change','Engine','Drain and replace engine oil; check for contamination and leaks.','high',NULL,100.0,''),
+('Engine Oil Filter Replacement','Engine','Replace engine oil filter during oil service; verify seal and check for leaks after start.','high',NULL,100.0,''),
+('Fuel Filter / Water Separator Service','Fuel System','Inspect/replace fuel filter elements and drain water separator bowl; check for water or debris.','high',90,NULL,''),
+('Fuel System Inspection','Fuel System','Inspect fuel lines, clamps, tank vents, and connections for leaks, chafing, or corrosion.','high',180,NULL,''),
+('Engine Coolant Check/Service','Cooling System','Check coolant level/condition; inspect hoses and clamps; service or replace coolant per engine manual.','medium',180,NULL,''),
+('Raw Water Impeller Inspection','Cooling System','Inspect raw-water pump impeller for cracks, set, or missing vanes; replace if worn.','high',365,NULL,''),
+('Belt and Hose Inspection','Engine','Inspect belts for cracks/tension/wear and hoses for softness, bulging, leaks, or chafing.','medium',90,NULL,''),
+('Gearbox/Transmission Oil Change','Propulsion','Check/replace gearbox or transmission oil; inspect for metal particles and leaks.','medium',NULL,200.0,''),
+('Propeller and Shaft Inspection','Propulsion','Inspect propeller, shaft, cotter pin, cutlass bearing play, and zincs/anodes; remove fouling.','medium',180,NULL,''),
+('Anode (Zinc) Inspection/Replacement','Hull & Deck','Inspect sacrificial anodes and replace when 50% depleted; check bonding connections.','medium',90,NULL,''),
+('Battery Inspection and Test','Electrical','Inspect battery terminals/cables for corrosion, secure mounts, electrolyte (if applicable), and load-test.','medium',60,NULL,''),
+('Electrical Connections Check','Electrical','Inspect electrical panel, breakers, wiring, and connections for corrosion, heat damage, or looseness.','medium',180,NULL,''),
+('Bilge Pump Test','Plumbing','Test bilge pump(s), float switches, alarms, and discharge hoses for proper operation.','high',30,NULL,''),
+('Fire Extinguisher Inspection','Safety','Inspect fire extinguishers for charge, seal, damage, expiry/service date; confirm mounting/access.','critical',30,NULL,''),
+('Life Jackets / PFD Inspection','Safety','Inspect life jackets/PFDs for condition, buoyancy, straps, lights/whistles, and correct quantity.','high',90,NULL,''),
+('Flares and Visual Distress Signals Check','Safety','Check expiry dates and condition of flares/visual distress signals; replace expired items.','critical',180,NULL,''),
+('EPIRB/PLB Test and Registration Check','Safety','Test EPIRB/PLB per manufacturer instructions; confirm registration details and battery/service dates.','high',90,NULL,''),
+('First Aid Kit Inspection','Safety','Inspect first aid kit contents; replace expired or used items and restock essentials.','medium',90,NULL,''),
+('Navigation Lights Test','Navigation','Test all navigation lights and switches; replace failed bulbs/fixtures and clean lenses.','high',30,NULL,''),
+('VHF Radio Check','Navigation','Test VHF radio transmit/receive, antenna connection, and DSC/MMSI settings where applicable.','medium',60,NULL,''),
+('Hull and Deck Inspection','Hull & Deck','Inspect hull, deck fittings, rails, hatches, and seacocks for damage, leaks, or corrosion.','medium',180,NULL,''),
+('Through-Hull/Seacock Operation Check','Hull & Deck','Exercise and inspect through-hulls/seacocks for free movement, leaks, and hose clamp condition.','high',180,NULL,''),
+('Anchor and Mooring Gear Inspection','Anchoring & Mooring','Inspect anchor, chain/rode, shackles, windlass, cleats, and mooring lines for wear or damage.','medium',90,NULL,''),
+('Engine Room/Compartment Cleaning','General','Clean engine compartment/bilge area; check for new leaks, loose fasteners, or chafing.','low',30,NULL,''),
+('General Safety Equipment Audit','Safety','Verify presence and condition of safety gear (horn, throwable device, tools, flashlight, fire blanket) per local requirements.','high',180,NULL,'');
+UPDATE app_settings SET value='13' WHERE key='schema_version';
+""",
         }
 
     def _init_new(self):
@@ -1667,6 +1733,39 @@ UPDATE app_settings SET value='10' WHERE key='schema_version';
         except Exception as e:
             logger.error("Restore from %s failed: %s", p, e, exc_info=True)
             return False
+
+    def restore_from_backup(self, path: str) -> bool:
+        """Restore the database from a user-selected backup file.
+
+        The source is integrity-checked before replacement. This is a
+        high-risk operation: callers should create an emergency backup first and
+        audit the action.
+        """
+        if not path:
+            raise ValidationError("No backup file selected")
+        src = Path(path).expanduser()
+        if not src.exists() or not src.is_file():
+            raise ValidationError("Backup file not found: %s" % src)
+        # Allow restores from outside BACKUP_DIR (user-selected files), but
+        # require a normal SQLite backup extension to reduce accidental picks.
+        if src.suffix.lower() not in (".db", ".sqlite", ".sqlite3"):
+            raise ValidationError("Backup file must be a .db, .sqlite, or .sqlite3 file")
+        src_str = str(src.resolve())
+        try:
+            self.audit("restore_requested", "database", None,
+                       new_values={"source": src_str})
+        except Exception:
+            pass
+        ok = self._restore_specific(src_str)
+        if ok:
+            # Bring restored DB up to current schema before use.
+            self._migrate()
+            try:
+                self.audit("restore_completed", "database", None,
+                           new_values={"source": src_str})
+            except Exception:
+                pass
+        return ok
 
     @contextmanager
     def cursor(self) -> Iterator[sqlite3.Cursor]:
@@ -1770,9 +1869,6 @@ UPDATE app_settings SET value='10' WHERE key='schema_version';
                 t['vessel_name'] = self._vcache.get(t['vessel_id'], 'Unknown')
         return tasks
 
-    def get_tasks(self):
-        return self.get_tasks_with_vessels()
-
     def get_task(self, tid):
         tasks = self.get_tasks_with_vessels()
         return next((t for t in tasks if t['id'] == tid), None)
@@ -1825,15 +1921,28 @@ UPDATE app_settings SET value='10' WHERE key='schema_version';
         r = self.q("SELECT * FROM inventory_items WHERE id=?", (iid,))
         return r[0] if r else None
 
+    def get_part_categories(self):
+        rows = self.q("SELECT name FROM part_categories ORDER BY name COLLATE NOCASE")
+        return [r['name'] for r in rows]
+
+    def ensure_part_category(self, name: str):
+        name = (name or "").strip()
+        if not name:
+            return None
+        self.u("INSERT OR IGNORE INTO part_categories(name) VALUES(?)", (name,))
+        return name
+
     def add_item(self, name, pn, cat, stock, minstock, cost, supplier_id=None):
         name = DataValidator.validate_item_name(name)
         DataValidator.validate_stock(stock, minstock)
         cost = DataValidator.to_float(cost, "Unit cost")
         if cost < 0:
             raise ValidationError("Unit cost cannot be negative")
+        cat = (cat or "").strip()
+        self.ensure_part_category(cat)
         with self.cursor() as c:
             c.execute("INSERT INTO inventory_items(name,part_number,category,current_stock,minimum_stock,unit_cost,supplier_id) VALUES(?,?,?,?,?,?,?)",
-                      (name, pn.strip(), cat.strip(), stock, minstock, cost, supplier_id or None))
+                      (name, (pn or "").strip(), cat, stock, minstock, cost, supplier_id or None))
             rid = c.lastrowid
             if stock:
                 c.execute("INSERT INTO stock_transactions(item_id,quantity,transaction_type,notes) VALUES(?,?,'add','Initial stock')",
@@ -1850,9 +1959,12 @@ UPDATE app_settings SET value='10' WHERE key='schema_version';
         cost = DataValidator.to_float(cost, "Unit cost")
         if cost < 0:
             raise ValidationError("Unit cost cannot be negative")
+        cat = (cat or "").strip()
+        pn = (pn or "").strip()
+        self.ensure_part_category(cat)
         with self.cursor() as c:
             c.execute("UPDATE inventory_items SET name=?,part_number=?,category=?,current_stock=?,minimum_stock=?,unit_cost=?,supplier_id=? WHERE id=?",
-                      (name, pn.strip(), cat.strip(), stock, minstock, cost, supplier_id or None, iid))
+                      (name, pn, cat, stock, minstock, cost, supplier_id or None, iid))
             rc = c.rowcount
             if rc and old is not None and (old.get('current_stock') or 0) != stock:
                 delta = stock - (old.get('current_stock') or 0)
@@ -2015,10 +2127,13 @@ UPDATE app_settings SET value='10' WHERE key='schema_version';
 
     # ---- Audit Log ----
     def audit(self, action: str, entity_type: str = None, entity_id: int = None,
-              old_values: dict = None, new_values: dict = None, session_id: str = None):
+              old_values: dict = None, new_values: dict = None, session_id: str = None,
+              user: str = None):
         try:
-            self.ins("INSERT INTO audit_log(action,entity_type,entity_id,old_values,new_values,session_id) VALUES(?,?,?,?,?,?)",
-                     (action, entity_type, entity_id,
+            self.ins("""INSERT INTO audit_log(user,action,entity_type,entity_id,old_values,new_values,session_id)
+                        VALUES(?,?,?,?,?,?,?)""",
+                     (user or current_user_name.get() or "system",
+                      action, entity_type, entity_id,
                       json.dumps(old_values, default=str) if old_values else None,
                       json.dumps(new_values, default=str) if new_values else None,
                       session_id or request_id.get()))
@@ -2027,6 +2142,104 @@ UPDATE app_settings SET value='10' WHERE key='schema_version';
 
     def get_audit_log(self, limit: int = 200):
         return self.q("SELECT * FROM audit_log ORDER BY timestamp DESC LIMIT ?", (limit,))
+
+    # ---- Users / Accounts ----
+    def list_users(self):
+        return self.q("SELECT id,username,display_name,role,active,created_at,last_login_at FROM users ORDER BY role DESC, username")
+
+    def get_user(self, user_id: int):
+        rows = self.q("SELECT id,username,display_name,role,active,created_at,last_login_at FROM users WHERE id=?", (user_id,))
+        return rows[0] if rows else None
+
+    def get_user_by_username(self, username: str):
+        rows = self.q("SELECT * FROM users WHERE lower(username)=lower(?)", ((username or "").strip(),))
+        return rows[0] if rows else None
+
+    def authenticate_user(self, username: str, password: str):
+        user = self.get_user_by_username(username)
+        if not user or not user.get('active'):
+            return None
+        stored = user.get('password_hash') or ""
+        if stored == "":
+            # First-login / unset password: allow only empty password and force reset.
+            if password == "":
+                return user
+            return None
+        if verify_pin(password, stored):
+            try:
+                self.u("UPDATE users SET last_login_at=datetime('now') WHERE id=?", (user['id'],))
+            except Exception:
+                pass
+            return user
+        return None
+
+    def create_user(self, username: str, display_name: str, role: str, password: str, active: bool = True):
+        username = DataValidator.required(username, "Username")
+        DataValidator.maxlen(username, "Username", 60)
+        if not username.replace("_", "").replace("-", "").replace(".", "").isalnum():
+            raise ValidationError("Username may contain letters, numbers, dot, underscore, or hyphen")
+        role = (role or "user").strip().lower()
+        if role not in ("admin", "user"):
+            raise ValidationError("Role must be admin or user")
+        if not password or len(password) < 4:
+            raise ValidationError("Password must be at least 4 characters")
+        existing = self.get_user_by_username(username)
+        if existing:
+            raise ValidationError("Username already exists")
+        uid = self.ins("""INSERT INTO users(username,display_name,role,password_hash,active)
+                          VALUES(?,?,?,?,?)""",
+                       (username, (display_name or "").strip(), role, hash_pin(password), 1 if active else 0))
+        self.audit("create", "user", uid, new_values={"username": username, "role": role, "active": bool(active)})
+        return uid
+
+    def update_user(self, user_id: int, display_name: str, role: str, active: bool, new_password: str = None):
+        user = self.get_user(user_id)
+        if not user:
+            raise ValidationError("User not found")
+        role = (role or "user").strip().lower()
+        if role not in ("admin", "user"):
+            raise ValidationError("Role must be admin or user")
+        if user['role'] == 'admin' and role != 'admin':
+            admins = self.q("SELECT COUNT(*) c FROM users WHERE role='admin' AND active=1 AND id<>?", (user_id,))
+            if not admins or admins[0]['c'] == 0:
+                raise ValidationError("Cannot remove or demote the last active admin account")
+        if user['role'] == 'admin' and not active:
+            admins = self.q("SELECT COUNT(*) c FROM users WHERE role='admin' AND active=1 AND id<>?", (user_id,))
+            if not admins or admins[0]['c'] == 0:
+                raise ValidationError("Cannot disable the last active admin account")
+        if new_password:
+            if len(new_password) < 4:
+                raise ValidationError("Password must be at least 4 characters")
+            self.u("UPDATE users SET display_name=?,role=?,active=?,password_hash=? WHERE id=?",
+                   ((display_name or "").strip(), role, 1 if active else 0, hash_pin(new_password), user_id))
+        else:
+            self.u("UPDATE users SET display_name=?,role=?,active=? WHERE id=?",
+                   ((display_name or "").strip(), role, 1 if active else 0, user_id))
+        self.audit("update", "user", user_id,
+                   new_values={"username": user['username'], "role": role, "active": bool(active),
+                               "password_changed": bool(new_password)})
+        return True
+
+    def delete_user(self, user_id: int):
+        user = self.get_user(user_id)
+        if not user:
+            return 0
+        if user['role'] == 'admin':
+            admins = self.q("SELECT COUNT(*) c FROM users WHERE role='admin' AND active=1 AND id<>?", (user_id,))
+            if not admins or admins[0]['c'] == 0:
+                raise ValidationError("Cannot delete the last active admin account")
+        rc = self.u("DELETE FROM users WHERE id=?", (user_id,))
+        if rc:
+            self.audit("delete", "user", user_id, old_values={"username": user['username'], "role": user['role']})
+        return rc
+
+    def set_user_password(self, user_id: int, new_password: str):
+        if not new_password or len(new_password) < 4:
+            raise ValidationError("Password must be at least 4 characters")
+        rc = self.u("UPDATE users SET password_hash=? WHERE id=?", (hash_pin(new_password), user_id))
+        if rc:
+            self.audit("password_change", "user", user_id)
+        return rc
 
     # ---- Expenses ----
     def get_expenses(self, vessel_id: int = None, category: str = None, year: int = None):
@@ -2111,7 +2324,21 @@ UPDATE app_settings SET value='10' WHERE key='schema_version';
         sql += " GROUP BY category ORDER BY total DESC"
         rows = self.q(sql, tuple(params))
         total = sum(r['total'] for r in rows) if rows else 0.0
-        return {"by_category": rows, "total": total, "count": sum(r['count'] for r in rows) if rows else 0}
+        cur_sql = "SELECT DISTINCT currency FROM expenses WHERE 1=1"
+        cur_params = []
+        if vessel_id:
+            cur_sql += " AND vessel_id=?"
+            cur_params.append(vessel_id)
+        if year:
+            cur_sql += " AND strftime('%Y',expense_date)=?"
+            cur_params.append(str(year))
+        currencies = [r['currency'] for r in self.q(cur_sql, tuple(cur_params))
+                      if r.get('currency')]
+        mixed = len(set(currencies)) > 1
+        return {"by_category": rows, "total": total,
+                "count": sum(r['count'] for r in rows) if rows else 0,
+                "currencies": sorted(set(currencies)),
+                "mixed_currency": mixed}
 
     # ---- Budgets ----
     def get_budgets(self, vessel_id: int = None, year: int = None):
@@ -2303,29 +2530,50 @@ UPDATE app_settings SET value='10' WHERE key='schema_version';
             return default
 
     def prune_old_data(self):
+        """Optionally prune old operational records.
+
+        Audit records are never auto-deleted because they are part of the
+        accountability trail. Financial/trip/fuel pruning is disabled by default
+        and should only be enabled after confirming legal/tax retention duties.
+        """
         enabled = str(self.get_setting("prune_old_data", "false")).strip().lower()
         if enabled not in ("1", "true", "yes", "on"):
             return
-        audit_days = self._retention_days(self.get_setting("audit_retention_days", "365"), 365)
         data_days = self._retention_days(self.get_setting("data_retention_days", "730"), 730)
-        try:
-            removed = self.u("DELETE FROM audit_log WHERE timestamp < datetime('now', ?)", ("-%d days" % audit_days,))
-            if removed:
-                logger.info("Pruned %d audit entries older than %d days", removed, audit_days)
-        except Exception as e:
-            logger.warning("Audit prune failed: %s", e)
+        pruned = {}
         for table in ("expenses", "trip_logs", "fuel_logs"):
             try:
                 removed = self.u("DELETE FROM %s WHERE created_at < datetime('now', ?)" % table, ("-%d days" % data_days,))
                 if removed:
+                    pruned[table] = removed
                     logger.warning("Pruned %d rows from %s older than %d days", removed, table, data_days)
             except Exception as e:
                 logger.warning("Prune of %s failed: %s", table, e)
+        if pruned:
+            try:
+                self.audit("prune_old_data", "database", None,
+                           new_values={"retention_days": data_days, "rows_removed": pruned,
+                                       "audit_log_pruned": False})
+            except Exception:
+                pass
 
-    # ---- GDPR Data Export / Erasure ----
+    # ---- Data Export / Erasure ----
     def export_all_user_data(self) -> Dict[str, Any]:
+        settings = self.q("SELECT * FROM app_settings")
+        redacted = []
+        for row in settings:
+            item = dict(row)
+            if str(item.get("key", "")) == "pin_hash" and item.get("value"):
+                item["value"] = "[REDACTED]"
+            redacted.append(item)
         return {
             "exported_at": datetime.datetime.now().isoformat(),
+            "export_type": "vessel_keeper_full_data_export",
+            "legal_notice": (
+                "Informational export only. Not legal advice and not a statutory filing. "
+                "Verify record-keeping, tax, maritime and privacy obligations with the "
+                "relevant authority for Trinidad and Tobago or the applicable jurisdiction."
+            ),
             "vessels": self.q("SELECT * FROM vessels"),
             "expenses": self.q("SELECT * FROM expenses"),
             "trips": self.q("SELECT * FROM trip_logs"),
@@ -2342,7 +2590,7 @@ UPDATE app_settings SET value='10' WHERE key='schema_version';
             "task_templates": self.q("SELECT * FROM task_templates"),
             "task_parts": self.q("SELECT * FROM task_parts"),
             "audit_log": self.q("SELECT * FROM audit_log"),
-            "settings": self.q("SELECT * FROM app_settings"),
+            "settings": redacted,
         }
 
     def delete_all_user_data(self):
@@ -2354,11 +2602,13 @@ UPDATE app_settings SET value='10' WHERE key='schema_version';
                           'task_parts', 'task_templates', 'maintenance_tasks', 'trip_logs',
                           'inventory_items', 'suppliers', 'vessels']:
                 c.execute("DELETE FROM %s" % table)
-            # Audit snapshots can contain personal data, so they are erased too.
+            # Audit snapshots can contain personal data; erase them but leave a
+            # final marker that this erasure occurred.
             c.execute("DELETE FROM audit_log")
         with self._vlock:
             self._vcache.clear()
-        self.audit("gdpr_delete", "all", None)
+        self.audit("delete_all_user_data", "all", None,
+                   new_values={"note": "All user data erased after confirmation; prior audit entries removed as part of erasure."})
 
     # ---- Crew ----
     def get_crew_members(self):
@@ -2629,6 +2879,18 @@ UPDATE app_settings SET value='10' WHERE key='schema_version';
         return count
 
     # ---- Export ----
+    @staticmethod
+    def _csv_safe(value):
+        """Prevent spreadsheet formula injection in CSV exports."""
+        if value is None:
+            return ""
+        if isinstance(value, (int, float, bool)):
+            return value
+        text = str(value)
+        if text and text[:1] in ("=", "+", "-", "@", "\t", "\r"):
+            return "'" + text
+        return text
+
     def export_csv(self, path: str, query: str, params: tuple = (), comments: tuple = ()) -> int:
         if not str(path).lower().endswith(".csv"):
             path = str(path) + ".csv"
@@ -2650,7 +2912,8 @@ UPDATE app_settings SET value='10' WHERE key='schema_version';
                     f.write("# %s\n" % text)
             w = csv.DictWriter(f, fieldnames=list(rows[0].keys()))
             w.writeheader()
-            w.writerows(rows)
+            for row in rows:
+                w.writerow({k: self._csv_safe(v) for k, v in row.items()})
         return len(rows)
 
     def close(self):
@@ -3000,7 +3263,7 @@ class InventoryDialog(EntityDialog):
     def __init__(self, parent, db, item=None):
         super().__init__(parent, "Edit Item" if item else "Add Inventory Item",
                          [("name", "Item Name *", str), ("part_number", "Part Number", str),
-                          ("category", "Category", str), ("current_stock", "Current Stock", str),
+                          ("category", "Category", 'combo_entry'), ("current_stock", "Current Stock", str),
                           ("minimum_stock", "Minimum Stock", str), ("unit_cost", "Unit Cost", str),
                           ("supplier", "Supplier", 'combo')])
         self._iid = item['id'] if item else None
@@ -3011,9 +3274,16 @@ class InventoryDialog(EntityDialog):
             self._supmap[s['name']] = s['id']
             self._supidmap[s['id']] = s['name']
         self.set_combo("supplier", list(self._supmap.keys()))
+        try:
+            categories = db.get_part_categories()
+        except Exception:
+            categories = []
+        if categories:
+            self.set_combo("category", categories)
         if item:
-            for k in ('name', 'part_number', 'category'):
+            for k in ('name', 'part_number'):
                 self.set_val(k, item.get(k, ''))
+            self.set_val("category", item.get('category', '') or '')
             self.set_val("current_stock", str(item.get('current_stock', 0)))
             self.set_val("minimum_stock", str(item.get('minimum_stock', 0)))
             self.set_val("unit_cost", str(item.get('unit_cost', 0.0)))
@@ -3079,9 +3349,9 @@ class ExpenseDialog(EntityDialog):
                           ("amount", "Amount *", str), ("currency", "Currency", "combo"),
                           ("expense_date", "Date (%s) *" % date_input_hint(), str),
                           ("description", "Description", "textview"), ("vendor", "Vendor", str),
-                          ("tax_deductible", "Tax Deductible", bool),
+                          ("tax_deductible", "Potentially tax-deductible (verify)", bool),
                           ("tax_category", "Tax Type", "combo"),
-                          ("gst_rate", "%s rate (%%)" % tax_label, str)])
+                          ("gst_rate", "%s rate (%%, estimate)" % tax_label, str)])
         self._db = db
         self._categories = list(dict.fromkeys((categories or []) + self.CATEGORIES))
         self._currencies = list(dict.fromkeys((currencies or []) + self.CURRENCIES))
@@ -3138,6 +3408,13 @@ class ExpenseDialog(EntityDialog):
             if expense.trip_id:
                 self._trip_combo.set_active_id(str(expense.trip_id))
 
+        tax_note = Gtk.Label(label="Tax/deductibility values are informational estimates only. "
+                                   "Confirm rates, exemptions, and deductibility with the relevant "
+                                   "authority/accountant (e.g. BIR/TT Customs for Trinidad and Tobago).")
+        tax_note.set_xalign(0)
+        tax_note.set_line_wrap(True)
+        tax_note.get_style_context().add_class("dim-label")
+        self.get_content_area().pack_start(tax_note, False, False, 4)
         self.show_all()
 
     def get_expense(self):
@@ -3623,10 +3900,14 @@ class PreferencesDialog(Gtk.Dialog):
         add_entry(gen, "backup_retention_days", "Backup retention (days)", config.get("backup_retention_days", 30))
         add_entry(gen, "backup_interval_hours", "Backup interval (hours)", config.get("backup_interval_hours", 24))
         add_entry(gen, "auto_backup", "Auto backup", config.get("auto_backup", True), 'combo')
-        add_entry(gen, "data_retention_days", "Data retention (days)", config.get("data_retention_days", 730))
-        add_entry(gen, "prune_old_data", "Auto-prune old records", config.get("prune_old_data", False), 'combo')
-        note = Gtk.Label(label="Auto-pruning permanently deletes expenses, trips and fuel logs\nolder than the retention period at startup. Off by default.")
+        add_entry(gen, "data_retention_days", "Operational record retention (days)", config.get("data_retention_days", 730))
+        add_entry(gen, "prune_old_data", "Auto-prune old operational records", config.get("prune_old_data", False), 'combo')
+        note = Gtk.Label(label="Off by default. If enabled, auto-pruning permanently deletes expenses, trips\n"
+                              "and fuel logs older than the retention period at startup. Audit log entries\n"
+                              "are never auto-deleted. Confirm tax/maritime record-retention duties before\n"
+                              "enabling (TT and other jurisdictions may require records for several years).")
         note.set_xalign(0)
+        note.set_line_wrap(True)
         note.get_style_context().add_class("dim-label")
         gen.pack_start(note, False, False, 0)
         notebook.append_page(gen, Gtk.Label(label="General"))
@@ -3638,7 +3919,7 @@ class PreferencesDialog(Gtk.Dialog):
         sec_lbl.set_markup("<b>Security &amp; Compliance Settings</b>")
         sec.pack_start(sec_lbl, False, False, 0)
         add_entry(sec, "session_timeout_minutes", "Session timeout (minutes, 0=off)", config.get("session_timeout_minutes", 30))
-        add_entry(sec, "audit_retention_days", "Audit log retention (days)", config.get("audit_retention_days", 365))
+        add_entry(sec, "audit_retention_days", "Audit retention target (days, audit log not auto-deleted)", config.get("audit_retention_days", 365))
         add_entry(sec, "require_pin", "Require PIN to open", config.get("require_pin", False), 'combo')
         self._pin_entry = Gtk.Entry()
         self._pin_entry.set_placeholder_text("New PIN (4-8 digits, leave blank to keep)")
@@ -4273,6 +4554,7 @@ class VesselKeeperApp:
         self._session_id = uuid.uuid4().hex
         self._last_activity = time.time()
         self._session_timer_id = None
+        self.current_user = None
         self._bg_thread = None
         self._bg_stop = threading.Event()
         self._pages = {}
@@ -4306,6 +4588,9 @@ class VesselKeeperApp:
         self._restore_pos()
         self.window.show_all()
 
+        if not self._login_flow():
+            self._shutdown()
+            return
         if not self._check_pin_at_startup():
             # Fail closed: do not open the main window when the PIN is wrong.
             self._shutdown()
@@ -4402,11 +4687,198 @@ class VesselKeeperApp:
         bind("<Control>p", self._show_prefs)
         bind("<Control>s", self._export_dialog)
 
-    def _on_key_press(self, widget, event):
-        self._mark_activity()
+    # ---- PIN / sessions ----
+    def _is_admin(self):
+        return bool(self.current_user and self.current_user.get('role') == 'admin')
+
+    def _require_admin(self, action="perform this action"):
+        if self._is_admin():
+            return True
+        show_error(self.window, "Administrator access is required to %s." % action)
         return False
 
-    # ---- PIN / sessions ----
+    def _login_flow(self):
+        try:
+            users = self.db.list_users()
+        except Exception as e:
+            show_error(self.window, "Could not initialize user accounts: %s" % e)
+            return False
+
+        if not users:
+            # Fresh instance: require admin registration and optional user setup.
+            if not self._initial_setup_dialog():
+                return False
+            # After setup, continue to normal login portal.
+            users = self.db.list_users()
+            if not users:
+                return False
+
+        return self._login_dialog()
+
+    def _initial_setup_dialog(self):
+        dlg = Gtk.Dialog(title="Vessel Keeper - Initial Setup", transient_for=self.window, flags=0, modal=True)
+        dlg.set_default_size(460, -1)
+        area = dlg.get_content_area()
+        area.set_spacing(8)
+        area.set_border_width(14)
+
+        title = Gtk.Label()
+        title.set_markup("<b>Administrator account setup</b>")
+        title.set_xalign(0)
+        area.pack_start(title, False, False, 0)
+        intro = Gtk.Label(label="Fresh installation detected. Create an administrator account before using Vessel Keeper. "
+                               "You can also add standard user accounts now.")
+        intro.set_xalign(0)
+        intro.set_line_wrap(True)
+        area.pack_start(intro, False, False, 0)
+
+        def add_labeled(label, secret=False, value=""):
+            area.pack_start(Gtk.Label(label=label, xalign=0), False, False, 0)
+            e = Gtk.Entry()
+            e.set_visibility(not secret)
+            if value:
+                e.set_text(value)
+            area.pack_start(e, False, False, 0)
+            return e
+
+        admin_user = add_labeled("Admin username:", value="admin")
+        admin_name = add_labeled("Admin display name:", value="Administrator")
+        admin_pw = add_labeled("Admin password (min 4 chars):", secret=True)
+        admin_pw2 = add_labeled("Confirm admin password:", secret=True)
+        admin_pw2.set_activates_default(True)
+
+        area.pack_start(Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL), False, False, 4)
+        area.pack_start(Gtk.Label(label="Optional: create first standard user now (leave blank to skip).", xalign=0), False, False, 0)
+        user_user = add_labeled("User username:")
+        user_name = add_labeled("User display name:")
+        user_pw = add_labeled("User password (min 4 chars):", secret=True)
+        user_pw2 = add_labeled("Confirm user password:", secret=True)
+
+        dlg.add_button("Quit", Gtk.ResponseType.CANCEL)
+        dlg.add_button("Create Accounts", Gtk.ResponseType.OK)
+        dlg.set_default_response(Gtk.ResponseType.OK)
+        dlg.show_all()
+        try:
+            while True:
+                resp = dlg.run()
+                if resp != Gtk.ResponseType.OK:
+                    return False
+                au = (admin_user.get_text() or "").strip()
+                an = (admin_name.get_text() or "").strip()
+                ap1 = admin_pw.get_text() or ""
+                ap2 = admin_pw2.get_text() or ""
+                if ap1 != ap2:
+                    show_error(dlg, "Admin passwords do not match.")
+                    continue
+                try:
+                    self.db.create_user(au, an or "Administrator", "admin", ap1, True)
+                except (ValidationError, DatabaseError) as e:
+                    show_error(dlg, str(e))
+                    continue
+
+                uu = (user_user.get_text() or "").strip()
+                un = (user_name.get_text() or "").strip()
+                up1 = user_pw.get_text() or ""
+                up2 = user_pw2.get_text() or ""
+                if uu or up1 or up2 or un:
+                    if up1 != up2:
+                        show_error(dlg, "User passwords do not match. Admin account was created; sign in as admin to add users.")
+                        return True
+                    try:
+                        self.db.create_user(uu, un or uu, "user", up1, True)
+                    except (ValidationError, DatabaseError) as e:
+                        show_error(dlg, "Admin account was created, but user account was not created: %s" % e)
+                        return True
+                return True
+        finally:
+            dlg.destroy()
+
+    def _login_dialog(self):
+        dlg = Gtk.Dialog(title="Sign In - Vessel Keeper", transient_for=self.window, flags=0, modal=True)
+        dlg.set_default_size(360, -1)
+        area = dlg.get_content_area()
+        area.set_spacing(8)
+        area.set_border_width(14)
+        area.pack_start(Gtk.Label(label="Username:", xalign=0), False, False, 0)
+        user_entry = Gtk.Entry()
+        area.pack_start(user_entry, False, False, 0)
+        area.pack_start(Gtk.Label(label="Password:", xalign=0), False, False, 0)
+        pw_entry = Gtk.Entry()
+        pw_entry.set_visibility(False)
+        pw_entry.set_activates_default(True)
+        area.pack_start(pw_entry, False, False, 0)
+        note = Gtk.Label(label="Sign in with your local Vessel Keeper account.")
+        note.set_xalign(0)
+        note.set_line_wrap(True)
+        note.get_style_context().add_class("dim-label")
+        area.pack_start(note, False, False, 0)
+        dlg.add_button("Quit", Gtk.ResponseType.CANCEL)
+        dlg.add_button("Sign In", Gtk.ResponseType.OK)
+        dlg.set_default_response(Gtk.ResponseType.OK)
+        dlg.show_all()
+        try:
+            while True:
+                resp = dlg.run()
+                if resp != Gtk.ResponseType.OK:
+                    return False
+                username = (user_entry.get_text() or "").strip()
+                password = pw_entry.get_text() or ""
+                user = self.db.authenticate_user(username, password)
+                if user is None:
+                    show_error(dlg, "Invalid username or password, or account is disabled.")
+                    pw_entry.set_text("")
+                    continue
+                if not (user.get('password_hash') or ""):
+                    # Legacy/unset password: force set before continuing.
+                    if not self._force_set_password_dialog(dlg, user):
+                        pw_entry.set_text("")
+                        continue
+                    user = self.db.get_user_by_username(username)
+                self.current_user = user
+                current_user_name.set(user['username'])
+                try:
+                    self.db.audit("login", "user", user['id'], new_values={"username": user['username']})
+                except Exception:
+                    pass
+                self.window.set_title("Vessel Keeper - %s (%s)" % (user.get('display_name') or user['username'], user['role']))
+                self._status("Signed in as %s (%s)" % (user['username'], user['role']))
+                return True
+        finally:
+            dlg.destroy()
+
+    def _force_set_password_dialog(self, parent, user):
+        dlg = Gtk.Dialog(title="Set Password", transient_for=parent, flags=0, modal=True)
+        dlg.set_default_size(340, -1)
+        area = dlg.get_content_area()
+        area.set_spacing(8)
+        area.set_border_width(14)
+        area.pack_start(Gtk.Label(label="New password for %s:" % user['username'], xalign=0), False, False, 0)
+        p1 = Gtk.Entry(); p1.set_visibility(False)
+        p2 = Gtk.Entry(); p2.set_visibility(False); p2.set_activates_default(True)
+        area.pack_start(p1, False, False, 0)
+        area.pack_start(Gtk.Label(label="Confirm password:", xalign=0), False, False, 0)
+        area.pack_start(p2, False, False, 0)
+        dlg.add_button("Cancel", Gtk.ResponseType.CANCEL)
+        dlg.add_button("Set Password", Gtk.ResponseType.OK)
+        dlg.set_default_response(Gtk.ResponseType.OK)
+        dlg.show_all()
+        try:
+            resp = dlg.run()
+            if resp != Gtk.ResponseType.OK:
+                return False
+            a, b = p1.get_text() or "", p2.get_text() or ""
+            if a != b:
+                show_error(dlg, "Passwords do not match.")
+                return False
+            try:
+                self.db.set_user_password(user['id'], a)
+            except (ValidationError, DatabaseError) as e:
+                show_error(dlg, str(e))
+                return False
+            return True
+        finally:
+            dlg.destroy()
+
     def _check_pin_at_startup(self):
         if not self.config.get("require_pin", False):
             return True
@@ -4462,6 +4934,40 @@ class VesselKeeperApp:
         finally:
             dlg.destroy()
 
+    def _unlock_user_prompt(self, title):
+        dlg = Gtk.Dialog(title=title, transient_for=self.window, flags=0, modal=True)
+        dlg.set_default_size(340, -1)
+        area = dlg.get_content_area()
+        area.set_spacing(8)
+        area.set_border_width(14)
+        area.pack_start(Gtk.Label(label="Password for %s:" % (self.current_user.get('username') if self.current_user else ''), xalign=0), False, False, 0)
+        entry = Gtk.Entry()
+        entry.set_visibility(False)
+        entry.set_activates_default(True)
+        area.pack_start(entry, False, False, 0)
+        dlg.add_button("Quit", Gtk.ResponseType.CANCEL)
+        dlg.add_button("Unlock", Gtk.ResponseType.OK)
+        dlg.set_default_response(Gtk.ResponseType.OK)
+        dlg.show_all()
+        try:
+            for remaining in (3, 2, 1):
+                resp = dlg.run()
+                if resp != Gtk.ResponseType.OK:
+                    return False
+                username = self.current_user.get('username') if self.current_user else ''
+                user = self.db.authenticate_user(username, entry.get_text() or "")
+                if user:
+                    self.current_user = user
+                    current_user_name.set(user['username'])
+                    self._mark_activity()
+                    return True
+                if remaining > 1:
+                    show_error(dlg, "Incorrect password. %d attempts remaining." % (remaining - 1))
+                    entry.set_text("")
+            return False
+        finally:
+            dlg.destroy()
+
     def _start_session_timeout(self):
         if self._session_timer_id:
             try:
@@ -4486,7 +4992,11 @@ class VesselKeeperApp:
             minutes = 0
         if minutes > 0 and (time.time() - self._last_activity) > minutes * 60:
             self._locked = True
-            if not self._pin_prompt("Session Locked - Enter PIN"):
+            if self.current_user:
+                ok = self._unlock_user_prompt("Session Locked - %s" % self.current_user.get('username'))
+            else:
+                ok = self._pin_prompt("Session Locked - Enter PIN")
+            if not ok:
                 self._shutdown()
                 return False
             self._locked = False
@@ -4589,6 +5099,7 @@ class VesselKeeperApp:
             pass
         file_menu.append(Gtk.SeparatorMenuItem())
         menu_item(file_menu, "Preferences…", self._show_prefs)
+        menu_item(file_menu, "Users & Roles…", self._show_users)
         file_menu.append(Gtk.SeparatorMenuItem())
         menu_item(file_menu, "Quit", self._shutdown)
 
@@ -4612,8 +5123,8 @@ class VesselKeeperApp:
         menu_item(tools_menu, "Task Templates…", self._manage_templates)
         menu_item(tools_menu, "Audit Log…", self._show_audit_log)
         tools_menu.append(Gtk.SeparatorMenuItem())
-        menu_item(tools_menu, "Export All Personal Data (JSON)…", self._gdpr_export)
-        menu_item(tools_menu, "Delete All Data…", self._gdpr_delete)
+        menu_item(tools_menu, "Export All Data (JSON)…", self._export_all_data_dialog)
+        menu_item(tools_menu, "Delete All Data…", self._delete_all_data_dialog)
 
         # Help
         help_menu = Gtk.Menu()
@@ -4868,12 +5379,23 @@ class VesselKeeperApp:
                 if not path:
                     return
                 try:
-                    count = self.db.export_csv(path, EXPORT_QUERIES[key])
+                    count = self.db.export_csv(path, EXPORT_QUERIES[key],
+                                               comments=self._export_comments(
+                                                   EXPORT_LABELS.get(key, key)))
                 except (ValidationError, DatabaseError, OSError) as e:
                     show_error(self.window, str(e))
                     return
                 if count:
-                    self._info("Export complete", "%d rows written to\n%s" % (count, path))
+                    try:
+                        self.db.audit("export_csv", "database", None,
+                                      new_values={"dataset": key, "rows": count,
+                                                  "file": os.path.basename(path)})
+                    except Exception:
+                        pass
+                    self._info("Export complete",
+                               "%d rows written to\n%s\n\n"
+                               "This export is informational only and is not a statutory filing. "
+                               "Verify requirements with the relevant authority." % (count, path))
                 else:
                     self._info("Nothing to export", "The %s dataset is empty." % EXPORT_LABELS.get(key, key))
         finally:
@@ -4886,7 +5408,137 @@ class VesselKeeperApp:
         d.run()
         d.destroy()
 
+    def _show_users(self):
+        if not self._require_admin("manage user accounts"):
+            return
+        dlg = Gtk.Dialog(title="Users & Roles", transient_for=self.window, flags=0, modal=True)
+        dlg.set_default_size(700, 360)
+        area = dlg.get_content_area()
+        area.set_spacing(8)
+        area.set_border_width(10)
+        store = Gtk.ListStore(int, str, str, str, str)
+        tv = Gtk.TreeView(model=store)
+        for i, title in [(1, "Username"), (2, "Display name"), (3, "Role"), (4, "Active")]:
+            col = Gtk.TreeViewColumn(title, Gtk.CellRendererText(), text=i)
+            col.set_resizable(True)
+            tv.append_column(col)
+        sw = Gtk.ScrolledWindow(); sw.set_vexpand(True); sw.add(tv)
+        area.pack_start(sw, True, True, 0)
+
+        def refresh():
+            store.clear()
+            for u in self.db.list_users():
+                store.append([u['id'], u['username'], u.get('display_name') or '', u['role'], "Yes" if u.get('active') else "No"])
+
+        def selected():
+            model, it = tv.get_selection().get_selected()
+            if not it:
+                return None
+            return model[it][0]
+
+        btns = Gtk.Box(spacing=6)
+        for label in ("Add User", "Set Password", "Toggle Active", "Delete User", "Close"):
+            b = Gtk.Button(label=label)
+            btns.pack_start(b, False, False, 0)
+            if label == "Close":
+                b.connect("clicked", lambda w: dlg.response(Gtk.ResponseType.CLOSE))
+            elif label == "Add User":
+                b.connect("clicked", lambda w: self._add_user_dialog(dlg, refresh))
+            elif label == "Set Password":
+                b.connect("clicked", lambda w: self._set_user_password_dialog(dlg, selected(), refresh))
+            elif label == "Toggle Active":
+                b.connect("clicked", lambda w: self._toggle_user_active(dlg, selected(), refresh))
+            elif label == "Delete User":
+                b.connect("clicked", lambda w: self._delete_user_dialog(dlg, selected(), refresh))
+        area.pack_start(btns, False, False, 0)
+        refresh()
+        dlg.show_all()
+        dlg.run()
+        dlg.destroy()
+
+    def _add_user_dialog(self, parent, refresh):
+        dlg = Gtk.Dialog(title="Add User", transient_for=parent, flags=0, modal=True)
+        area = dlg.get_content_area(); area.set_spacing(6); area.set_border_width(10)
+        entries = {}
+        for key, label, secret in [("username","Username",False),("display_name","Display name",False),("password","Password",True)]:
+            area.pack_start(Gtk.Label(label=label+":", xalign=0), False, False, 0)
+            e = Gtk.Entry(); e.set_visibility(not secret)
+            area.pack_start(e, False, False, 0)
+            entries[key]=e
+        area.pack_start(Gtk.Label(label="Role:", xalign=0), False, False, 0)
+        role = Gtk.ComboBoxText(); role.append("user","User"); role.append("admin","Admin"); role.set_active_id("user")
+        area.pack_start(role, False, False, 0)
+        dlg.add_button("Cancel", Gtk.ResponseType.CANCEL); dlg.add_button("Create", Gtk.ResponseType.OK)
+        dlg.show_all()
+        if dlg.run() == Gtk.ResponseType.OK:
+            try:
+                self.db.create_user(entries['username'].get_text(), entries['display_name'].get_text(),
+                                    role.get_active_id() or 'user', entries['password'].get_text(), True)
+                refresh()
+            except (ValidationError, DatabaseError) as e:
+                show_error(dlg, str(e))
+        dlg.destroy()
+
+    def _set_user_password_dialog(self, parent, user_id, refresh):
+        if not user_id:
+            show_error(parent, "Select a user first.")
+            return
+        dlg = Gtk.Dialog(title="Set Password", transient_for=parent, flags=0, modal=True)
+        area = dlg.get_content_area(); area.set_spacing(6); area.set_border_width(10)
+        area.pack_start(Gtk.Label(label="New password (min 4 chars):", xalign=0), False, False, 0)
+        p1 = Gtk.Entry(); p1.set_visibility(False); area.pack_start(p1, False, False, 0)
+        area.pack_start(Gtk.Label(label="Confirm password:", xalign=0), False, False, 0)
+        p2 = Gtk.Entry(); p2.set_visibility(False); area.pack_start(p2, False, False, 0)
+        dlg.add_button("Cancel", Gtk.ResponseType.CANCEL); dlg.add_button("Save", Gtk.ResponseType.OK)
+        dlg.show_all()
+        if dlg.run() == Gtk.ResponseType.OK:
+            if (p1.get_text() or "") != (p2.get_text() or ""):
+                show_error(dlg, "Passwords do not match.")
+            else:
+                try:
+                    self.db.set_user_password(user_id, p1.get_text() or "")
+                    refresh()
+                except (ValidationError, DatabaseError) as e:
+                    show_error(dlg, str(e))
+        dlg.destroy()
+
+    def _toggle_user_active(self, parent, user_id, refresh):
+        if not user_id:
+            show_error(parent, "Select a user first.")
+            return
+        user = self.db.get_user(user_id)
+        if not user:
+            return
+        if self.current_user and user_id == self.current_user.get('id') and user.get('active'):
+            show_error(parent, "You cannot disable the currently signed-in account.")
+            return
+        try:
+            self.db.update_user(user_id, user.get('display_name') or '', user['role'], not bool(user.get('active')))
+            refresh()
+        except (ValidationError, DatabaseError) as e:
+            show_error(parent, str(e))
+
+    def _delete_user_dialog(self, parent, user_id, refresh):
+        if not user_id:
+            show_error(parent, "Select a user first.")
+            return
+        user = self.db.get_user(user_id)
+        if not user:
+            return
+        if self.current_user and user_id == self.current_user.get('id'):
+            show_error(parent, "You cannot delete the currently signed-in account.")
+            return
+        if not confirm(parent, "Delete user '%s'? This cannot be undone." % user['username'], "Confirm Delete"):
+            return
+        try:
+            self.db.delete_user(user_id)
+            refresh()
+        except (ValidationError, DatabaseError) as e:
+            show_error(parent, str(e))
+
     def _show_prefs(self):
+        if not self._require_admin("change preferences"):
+            return
         dlg = PreferencesDialog(self.window, self.config, self.db, registry=self.registry)
         try:
             while True:
@@ -4901,8 +5553,8 @@ class VesselKeeperApp:
         finally:
             dlg.destroy()
 
-    def _gdpr_export(self):
-        chooser = Gtk.FileChooserDialog(title="Save Personal Data Export", transient_for=self.window,
+    def _export_all_data_dialog(self):
+        chooser = Gtk.FileChooserDialog(title="Save Data Export (JSON)", transient_for=self.window,
                                         action=Gtk.FileChooserAction.SAVE)
         chooser.add_buttons("Cancel", Gtk.ResponseType.CANCEL, "Save", Gtk.ResponseType.OK)
         chooser.set_do_overwrite_confirmation(True)
@@ -4914,27 +5566,61 @@ class VesselKeeperApp:
                     return
                 try:
                     data = self.db.export_all_user_data()
-                    with open(path, 'w', encoding='utf-8') as f:
-                        json.dump(data, f, indent=2, default=str)
-                except (DatabaseError, OSError) as e:
+                    payload = json.dumps(data, indent=2, default=str).encode('utf-8')
+                    from vessel_keeper_core import secure_write_bytes
+                    secure_write_bytes(path, payload, encrypt=True, mode=0o600)
+                    self.db.audit("export_all_data", "database", None,
+                                  new_values={"path": os.path.basename(path), "encrypted": True})
+                except (DatabaseError, OSError, Exception) as e:
                     show_error(self.window, str(e))
                     return
-                self._info("Export complete", "Personal data written to\n%s" % path)
+                self._info("Export complete",
+                           "Encrypted data export written to\n%s\n\n"
+                           "This export is encrypted for app-only access and contains personal/financial records. " 
+                           "Store it securely and share only when legally required." % path)
         finally:
             chooser.destroy()
 
-    def _gdpr_delete(self):
+    def _delete_all_data_dialog(self):
+        if not self._require_admin("delete all data"):
+            return
         d = Gtk.MessageDialog(transient_for=self.window, flags=0, message_type=Gtk.MessageType.WARNING,
                               buttons=Gtk.ButtonsType.NONE, text="Delete all data?")
-        d.format_secondary_text("This permanently removes every vessel, task, trip, crew member, "
-                                "expense and audit entry. This cannot be undone.")
+        d.format_secondary_text(
+            "This permanently removes operational records (vessels, tasks, trips, crew, "
+            "certifications, training, watch schedules, inventory, suppliers, expenses, "
+            "fuel logs, budgets, templates, parts, stock transactions) and audit entries "
+            "from this installation. User accounts and settings are kept.\n\n"
+            "Before continuing, confirm you have met legal/tax/maritime record-retention "
+            "and legal-hold obligations for Trinidad and Tobago and any other applicable "
+            "jurisdiction. Export data and create a backup first.\n\n"
+            "This cannot be undone.")
         d.add_button("Cancel", Gtk.ResponseType.CANCEL)
         d.add_button("Delete Everything", Gtk.ResponseType.OK)
         resp = d.run()
         d.destroy()
         if resp != Gtk.ResponseType.OK:
             return
+        # Best-effort safety backup before irreversible erasure.
         try:
+            os.makedirs(BACKUP_DIR, exist_ok=True)
+            emg = os.path.join(BACKUP_DIR, "emergency_before_delete_all_%s.db"
+                               % datetime.datetime.now().strftime("%Y%m%d_%H%M%S_%f"))
+            if not self.db.create_backup(emg):
+                if not confirm(self.window,
+                               "A safety backup could not be created. Deleting all data without a "
+                               "backup is extremely risky and may violate record-retention duties.\n\n"
+                               "Continue anyway?",
+                               "Backup failed"):
+                    return
+        except Exception:
+            if not confirm(self.window,
+                           "A safety backup could not be created. Continue with deletion anyway?",
+                           "Backup failed"):
+                return
+        try:
+            self.db.audit("delete_all_requested", "database", None,
+                          new_values={"warning": "user confirmed irreversible deletion"})
             self.db.delete_all_user_data()
         except DatabaseError as e:
             show_error(self.window, str(e))
@@ -5157,9 +5843,6 @@ class VesselKeeperApp:
              ("IMO No.", 9, 100, 'str'), ("Reg. Expiry", 10, 110, 'date')],
             "Search vessels…", (1, 2, 3, 4, 6, 7, 8, 9))
 
-    def _filter_vessels(self, row):
-        return True
-
     def _inventory_tab(self):
         adj = Gtk.Button(label="Adjust Stock…")
         adj.connect("clicked", lambda w: self._adjust_stock())
@@ -5169,9 +5852,6 @@ class VesselKeeperApp:
              ("Category", 3, 120, 'str'), ("Stock", 4, 70, 'int'), ("Min", 5, 60, 'int'),
              ("Unit Cost", 6, 90, 'money'), ("Supplier", 7, 150, 'str')],
             "Search inventory…", (1, 2, 3, 7), extras=[adj])
-
-    def _filter_items(self, row):
-        return True
 
     def _adjust_stock(self):
         iid = self._selected_id('inventory')
@@ -5523,9 +6203,9 @@ class VesselKeeperApp:
                 self._report_combo.set_active(0)
             except Exception:
                 pass
-        toolbar.pack_start(Gtk.Label(label="Regulatory report:", xalign=0), False, False, 6)
+        toolbar.pack_start(Gtk.Label(label="Regulatory reference report (informational):", xalign=0), False, False, 6)
         toolbar.pack_start(self._report_combo, False, False, 0)
-        export_btn = Gtk.Button(label="Export report…")
+        export_btn = Gtk.Button(label="Export reference report…")
         export_btn.connect("clicked", lambda w: self._export_regulatory_report())
         toolbar.pack_start(export_btn, False, False, 0)
         outer.pack_start(toolbar, False, False, 0)
@@ -5657,39 +6337,35 @@ class VesselKeeperApp:
         self._compliance_findings_lbl.set_markup(
             "<b>Current records to review (%d)</b>" % len(findings))
 
-    def _report_comments(self, title):
+    def _export_comments(self, title):
         rs = self.jurisdiction
         generated = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         if rs is None:
-            return ("Vessel Keeper report: %s" % title,
+            return ("Vessel Keeper export: %s" % title,
                     "Generated: %s" % generated,
-                    "Informational export only; not a statutory filing.")
+                    "Informational export only; not a statutory filing or legal advice.")
         authority = rs.authorities[0]["name"] if rs.authorities else "the relevant authority"
         tax_name = self.config.get("tax_regime", getattr(rs, "tax_name", "Tax"))
         tax_rate = float(self.config.get("tax_rate", getattr(rs, "tax_rate", 0.0)) or 0.0)
-        tax_text = tax_preset_label(rs, tax_rate, tax_name)
-        if self.config.get("verify_tax_rate", True):
-            if tax_rate > 0:
-                tax_line = ("Tax preset: %s (verify with %s)"
-                            % (tax_text,
-                               getattr(rs, "tax_authority", "") or authority))
-            else:
-                tax_line = ("Tax preset: %s (confirm the tax treatment with %s)"
-                            % (tax_text,
-                               getattr(rs, "tax_authority", "") or authority))
-        else:
-            tax_line = "Tax preset: %s (verification reminder disabled)" % tax_text
         return (
-            "Vessel Keeper regulatory report: %s" % title,
+            "Vessel Keeper export: %s" % title,
             "Jurisdiction: %s (%s), ruleset %s version %s, last reviewed %s"
             % (rs.name, rs.country_code, rs.id, rs.ruleset_version or "1.0.0",
                rs.updated_at or "unknown"),
-            tax_line,
+            "Tax preset: %s (informational only; verify with %s)"
+            % (tax_preset_label(rs, tax_rate, tax_name),
+               getattr(rs, "tax_authority", "") or authority),
             "Generated: %s" % generated,
-            "Informational export only; it is not a statutory filing. Verify current "
-            "requirements with %s." % authority,
+            "Informational export only; not a statutory filing or legal advice. "
+            "Verify current requirements with %s." % authority,
             rs.disclaimer,
         )
+
+    def _report_comments(self, title):
+        comments = list(self._export_comments(title))
+        if comments:
+            comments[0] = comments[0].replace("Vessel Keeper export:", "Vessel Keeper regulatory report:", 1)
+        return tuple(comments)
 
     def _export_regulatory_report(self):
         rs = self.jurisdiction
@@ -6527,8 +7203,13 @@ class VesselKeeperApp:
 
         # Finance
         try:
+            mixed = bool(finsum.get('mixed_currency'))
+            currencies = ", ".join(finsum.get('currencies') or [])
+            total_text = format_money(finsum.get('total_expenses') or 0.0)
+            if mixed:
+                total_text += " (mixed currencies: %s; totals not converted)" % currencies
             self._fin_labels['year'].set_text(str(finsum.get('year') or ''))
-            self._fin_labels['total_expenses'].set_text(format_money(finsum.get('total_expenses') or 0.0))
+            self._fin_labels['total_expenses'].set_text(total_text)
             self._fin_labels['expense_count'].set_text(str(finsum.get('expense_count') or 0))
             self._fin_labels['total_budget'].set_text(format_money(finsum.get('total_budget') or 0.0))
             self._fin_labels['budget_spent'].set_text(format_money(finsum.get('total_budget_spent') or 0.0))
@@ -6564,6 +7245,11 @@ class VesselKeeperApp:
             path = os.path.join(BACKUP_DIR, "vessel_keeper_%s.db"
                                 % datetime.datetime.now().strftime("%Y%m%d_%H%M%S_%f"))
             if self.db.create_backup(path):
+                try:
+                    self.db.audit("backup_created", "database", None,
+                                  new_values={"path": os.path.basename(path)})
+                except Exception:
+                    pass
                 self._info("Backup complete", "Database backed up to:\n%s" % path)
             else:
                 show_error(self.window, "Backup failed. See the log for details.")
@@ -6589,6 +7275,8 @@ class VesselKeeperApp:
             dlg.destroy()
 
     def _restore_from_backup_dialog(self):
+        if not self._require_admin("restore a backup"):
+            return
         dlg = Gtk.FileChooserDialog(title="Restore from Backup", transient_for=self.window,
                                     action=Gtk.FileChooserAction.OPEN)
         dlg.add_buttons("_Cancel", Gtk.ResponseType.CANCEL, "_Open", Gtk.ResponseType.OK)
@@ -6612,26 +7300,30 @@ class VesselKeeperApp:
             return
         if not confirm(self.window,
                        "Restoring will replace the current database with the selected backup. "
-                       "An emergency backup of the current database will be created first.\n\nContinue?",
+                       "An emergency backup of the current database will be created first. "
+                       "This action is recorded in the audit log.\n\n"
+                       "Only restore backups you trust. Continue?",
                        "Confirm Restore"):
             return
         try:
-            # Create emergency backup before restore
-            try:
-                os.makedirs(BACKUP_DIR, exist_ok=True)
-                emg = os.path.join(BACKUP_DIR, "emergency_before_restore_%s.db"
-                                   % datetime.datetime.now().strftime("%Y%m%d_%H%M%S_%f"))
-                self.db.create_backup(emg)
-            except Exception:
-                pass
+            # Create emergency backup before restore (fail closed).
+            os.makedirs(BACKUP_DIR, exist_ok=True)
+            emg = os.path.join(BACKUP_DIR, "emergency_before_restore_%s.db"
+                               % datetime.datetime.now().strftime("%Y%m%d_%H%M%S_%f"))
+            if not self.db.create_backup(emg):
+                show_error(self.window,
+                           "Restore cancelled: could not create an emergency backup of the current database.")
+                return
             ok = self.db.restore_from_backup(src)
             if ok:
                 self._info("Restore complete",
-                           "Database restored from:\n%s\n\nThe application will now shut down. "
-                           "Please restart it." % src)
+                           "Database restored from:\n%s\n\nEmergency backup saved to:\n%s\n\n"
+                           "The application will now shut down. Please restart it." % (src, emg))
                 self._shutdown()
             else:
-                show_error(self.window, "Restore failed. See the log for details.")
+                show_error(self.window,
+                           "Restore failed. The current database was not replaced. "
+                           "Emergency backup: %s" % emg)
         except Exception as e:
             show_error(self.window, str(e))
 
@@ -7032,13 +7724,15 @@ def _print_version():
 
 def _export_diagnostics_bundle(out_path=None):
     try:
-        Path(DATA_DIR).mkdir(parents=True, exist_ok=True)
-        Path(CONFIG_DIR).mkdir(parents=True, exist_ok=True)
+        from vessel_keeper_core import secure_write_bytes, secure_read_bytes, _secure_dir_permissions, _secure_path_permissions, secure_temp_path
+        _secure_dir_permissions(DATA_DIR, 0o700)
+        _secure_dir_permissions(CONFIG_DIR, 0o700)
         if out_path is None:
             ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
             out_path = os.path.join(DATA_DIR, "diagnostics_%s.zip" % ts)
         out_path = os.path.abspath(out_path)
-        with zipfile.ZipFile(out_path, 'w', zipfile.ZIP_DEFLATED) as zf:
+        tmp_zip = secure_temp_path(prefix='vk_diag_', suffix='.zip')
+        with zipfile.ZipFile(tmp_zip, 'w', zipfile.ZIP_DEFLATED) as zf:
             info = []
             info.append("app: %s %s build %s" % (APP_NAME, APP_VERSION, APP_BUILD))
             info.append("python: %s" % sys.version)
@@ -7051,14 +7745,18 @@ def _export_diagnostics_bundle(out_path=None):
             info.append("database: %s" % DATABASE_FILE)
             info.append("log_dir: %s" % LOG_DIR)
             zf.writestr("version.txt", "\n".join(info) + "\n")
-            # Redacted config
+            # Redacted config (supports encrypted config)
             try:
                 if os.path.exists(CONFIG_FILE):
-                    with open(CONFIG_FILE) as f:
-                        cfg = json.load(f)
-                    redacted = dict(cfg)
+                    try:
+                        raw = secure_read_bytes(CONFIG_FILE, decrypt=True)
+                        cfg = json.loads(raw.decode('utf-8'))
+                    except Exception:
+                        with open(CONFIG_FILE, 'r', encoding='utf-8') as f:
+                            cfg = json.load(f)
+                    redacted = dict(cfg) if isinstance(cfg, dict) else {}
                     for k in list(redacted.keys()):
-                        if 'pin' in k.lower() or 'hash' in k.lower() or 'password' in k.lower():
+                        if 'pin' in k.lower() or 'hash' in k.lower() or 'password' in k.lower() or 'secret' in k.lower() or 'token' in k.lower():
                             redacted[k] = "***REDACTED***"
                     zf.writestr("config_redacted.json", json.dumps(redacted, indent=2) + "\n")
             except Exception as e:
@@ -7067,7 +7765,7 @@ def _export_diagnostics_bundle(out_path=None):
             try:
                 log_path = os.path.join(LOG_DIR, "vessel_keeper.log")
                 if os.path.exists(log_path):
-                    with open(log_path) as f:
+                    with open(log_path, 'r', encoding='utf-8', errors='replace') as f:
                         content = f.read()
                     if len(content) > 100000:
                         content = content[-100000:]
@@ -7083,12 +7781,12 @@ def _export_diagnostics_bundle(out_path=None):
                     tables = [r[0] for r in cur.fetchall()]
                     rows = []
                     rows.append("tables: %s" % tables)
-                    for t in tables:
+                    for tname in tables:
                         try:
-                            cur.execute("SELECT COUNT(*) FROM %s" % t)
-                            rows.append("%s: %s" % (t, cur.fetchone()[0]))
+                            cur.execute("SELECT COUNT(*) FROM \"%s\"" % str(tname).replace('"','""'))
+                            rows.append("%s: %s" % (tname, cur.fetchone()[0]))
                         except Exception as e:
-                            rows.append("%s: ERROR %s" % (t, e))
+                            rows.append("%s: ERROR %s" % (tname, e))
                     try:
                         cur.execute("PRAGMA integrity_check")
                         rows.append("integrity_check: %s" % cur.fetchone()[0])
@@ -7098,6 +7796,14 @@ def _export_diagnostics_bundle(out_path=None):
                     zf.writestr("db_info.txt", "\n".join(rows) + "\n")
             except Exception as e:
                 zf.writestr("db_info.txt", "ERROR: %s\n" % e)
+        # Encrypt final bundle at rest (app-only)
+        with open(tmp_zip, 'rb') as f:
+            raw = f.read()
+        try:
+            os.remove(tmp_zip)
+        except Exception:
+            pass
+        secure_write_bytes(out_path, raw, encrypt=True, mode=0o600)
         return out_path
     except Exception as e:
         raise
