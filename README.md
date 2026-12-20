@@ -1,10 +1,25 @@
 # VesselKeeper
 
-VesselKeeper is a cross-platform desktop application for organizing vessel operations. It provides a single place to track maintenance, inventory, suppliers, expenses, crew, trips, fuel use, and budgets.
+**Turn vessel operations into one connected, cost-aware command center.**
 
-The primary interface is built with Python, GTK4, and libadwaita. The repository also includes a legacy GTK3 interface, Windows packaging scripts, and Trinidad & Tobago/CARICOM and international jurisdiction presets.
+VesselKeeper is a cross-platform desktop application that helps maritime teams bring fleet operations, maintenance, inventory, crew, trips, and finances into a single secure source of truth. Replace disconnected spreadsheets and manual logs with real-time operational visibility, proactive maintenance workflows, and faster, smarter decisions.
+
+Built for owners, operators, fleet managers, and crews, VesselKeeper delivers end-to-end lifecycle management—from vessel records and work orders to parts, suppliers, fuel, budgets, certifications, and exports. Its streamlined GTK4/libadwaita experience makes complex maritime operations easier to manage on Linux and Windows.
+
+The repository includes the Windows packaging workflow, a legacy GTK3 interface, and Caribbean-ready presets for Trinidad & Tobago, CARICOM jurisdictions, currency formats, dates, and taxes.
 
 ![VesselKeeper icon](vesselkeeper/vesselkeeper-icon.png)
+
+## Operational advantages
+
+- **One connected fleet platform** — Centralize vessel, maintenance, inventory, supplier, crew, trip, and financial data.
+- **Preventive maintenance intelligence** — Schedule tasks, track work orders, and stay ahead of service requirements.
+- **Inventory and cost control** — Manage parts usage, suppliers, expenses, receipts, and budgets in one workflow.
+- **Crew readiness at a glance** — Track certifications, training, watch schedules, and operational assignments.
+- **Mission-critical visibility** — Use dashboard alerts and global search to find issues and records faster.
+- **Auditable, portable records** — Export CSV data and create backups for migration, reporting, and continuity.
+- **Caribbean-ready by design** — Use jurisdiction presets tailored to Trinidad & Tobago and CARICOM markets.
+- **Secure by default** — Protect sensitive data with PIN authentication, role-based access, and encrypted diagnostics and exports.
 
 ## Features
 
