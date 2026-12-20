@@ -1,8 +1,0 @@
-# Vessel Keeper regulatory report: Crew List
-# Jurisdiction: Trinidad and Tobago (TT), ruleset tt version 1.0.0, last reviewed 2026-10-27
-# Tax preset: VAT 12.50% (verify with Board of Inland Revenue (BIR))
-# Generated: 2026-12-06 10:45:39
-# Informational export only; it is not a statutory filing. Verify current requirements with Maritime Services Division (MSD), Ministry of Works and Transport.
-# This application provides informational guard rails only. It is not legal advice and is not a substitute for current legislation, regulations, or direction from the relevant maritime and tax authorities. Presets such as tax rates, fees and certificate requirements may be out of date. Always verify with the named authority before relying on them.
-id,first_name,last_name,email,phone,emergency_contact,emergency_phone,role,date_joined,date_left,status,notes,created_at
-1,hu,man,,,,,Captain,2025-05-02,,active,,2026-10-27 23:20:05
