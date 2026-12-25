@@ -1,2 +1,0 @@
-# GTK/PyGObject must be installed from the OS packages (see README_LINUX.md).
-cryptography>=41

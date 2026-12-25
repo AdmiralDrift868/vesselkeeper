@@ -1,8 +1,0 @@
-target-version = "py311"
-
-[lint]
-select = [
-    "UP031", "BLE001", "S110", "UP006", "UP045", "RUF013", "F401",
-    "RUF012", "I001", "UP035", "G201", "UP024", "F841", "SIM102",
-    "EXE001", "UP032", "C408", "RUF022", "UP034", "FURB192", "TRY203",
-]
